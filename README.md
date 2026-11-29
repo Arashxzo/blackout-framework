@@ -1,103 +1,165 @@
 # BLACKOUT
 
-**An Android framework for controlled research on SMS payload transmission**
+**An Android telephony research framework for controlled testing of SMS payload transmission.**
 
-BLACKOUT is a native Android app (Kotlin + Jetpack Compose) that sends a binary SMS payload to a target number using a foreground service. It includes an optional Cloudflare Workers backend for subscription and credit management. By default, the app runs fully offline and makes no network requests.
+BLACKOUT is a native Android application built with Kotlin and Jetpack Compose. It sends a crafted binary SMS payload (a WAP Push PDU) to a target handset via `SmsManager.sendDataMessage()`. Because the PDU carries a malformed length field, decoding it on the receiving device triggers a `NegativeArraySizeException` in `WapPushOverSms.decodeWapPdu`, which is not caught in `InboundSmsHandler` and terminates the `com.android.phone` process — dropping any active call, including emergency calls, without any interaction from the victim.
 
-> **Use responsibly.** Test only on devices and SIM cards you own or have explicit written authorization for. Sending unsolicited or bulk messages can cause disruption, incur costs, and violate laws.
+The application ships with a full UI in English and Persian, a foreground sending service, local history, a panic-wipe option, and an optional Cloudflare Workers backend that adds subscription, credit, and payment management. By default, it runs fully offline and makes no network requests.
+
+> **Use responsibly.** This is a proof-of-concept for authorized security research only. Test exclusively on devices and SIM cards you own or have explicit written authorization to test. Using it against systems or people without consent is illegal and strictly prohibited.
 
 ## Screenshots
 
-| Home | History | Settings | Admin |
-|---|---|---|---|
-| ![Home](screenshots/home.jpg) | ![History](screenshots/history.jpg) | ![Settings](screenshots/settings.jpg) | ![Admin](screenshots/admin-panel.jpg) |
+| Home | History | Settings |
+|---|---|---|
+| ![Home](screenshots/home.jpg) | ![History](screenshots/history.jpg) | ![Settings](screenshots/settings.jpg) |
 
-## What the app does
+## How it works
 
-1. The user picks a target phone number, a quantity, a SIM slot, and a payload (destination port + data) from the UI in MainActivity.
-2. The app checks runtime permissions (SEND_SMS, phone state) and starts a foreground service (SmsService) with the user's parameters.
-3. SmsService acquires the correct SmsManager for the chosen SIM slot and calls sendDataMessage(target, port, pdu, …) in a loop for the requested quantity.
-4. A persistent notification shows progress; results are written to local history.
-5. All operations happen locally in offline mode — no backend is contacted.
+1. The user selects a target number (manually or auto-filled from an active SIM), picks a SIM slot, and enters the payload quantity. The flow is split into three terminal-style steps inside `MainActivity`.
+2. Runtime permissions (`SEND_SMS`, `READ_PHONE_STATE`, `READ_PHONE_NUMBERS`) are requested on the first launch. Once granted, the app starts the foreground service `SmsService` via `ContextCompat.startForegroundService()`.
+3. `SmsService` acquires the correct `SmsManager` for the selected subscription (`createForSubscriptionId` on Android 12+, `getSmsManagerForSubscriptionId` below), then loops `quantity` times, calling:
 
-## How the SMS payload works
+   ```kotlin
+   smsManager.sendDataMessage(target, null, 2948.toShort(), pdu, null, null)
+   ```
 
-BLACKOUT does not use sendTextMessage(). Instead it uses SmsManager.sendDataMessage() to transmit a raw binary PDU (Protocol Data Unit) — the low-level on-air format of an SMS.
+   Each iteration is followed by a one-second delay.
+4. A persistent notification shows progress, and log lines are streamed to the UI through `SmsEventBus`. On completion, results are written to local history.
+5. In offline mode, no network request is ever made. In subscription mode, credits are validated against the Worker before sending, and the balance is decremented by the exact quantity.
 
-- PDU – a ByteArray built in SmsService (e.g. byteArrayOf(0x01, 0x06, …)) that represents the binary body of the message.
-- Destination port – the data-message port (e.g. 2948), which tells the receiving handset/OEM how to route the binary payload.
-- Because this is a data SMS (not text), it is typically used for machine-to-machine signaling and is the core of the project's research scope.
+## Payload
 
-## Key source files
+The payload is the raw byte array that `SmsService` passes to `sendDataMessage()`:
 
-| File | Role |
-|---|---|
-| MainActivity.kt | Jetpack Compose UI, input validation, permission requests, starts the service |
-| SmsService.kt | Foreground service; builds the PDU and calls sendDataMessage() for each SIM and quantity |
-| HistoryStore / settings | Persists operations, clears data on demand |
-| backend/src/ | Optional Cloudflare Worker for subscription / credit / admin |
+```
+01 06 88 80 80 80 00 BE
+```
 
-## Operating modes
+It is sent as a **WAP Push data SMS** to destination port **2948**. When the receiving handset decodes this malformed PDU, the WAP Push parser attempts to allocate an array with a negative length, which the telephony stack does not catch, killing `com.android.phone` and briefly cutting the connection.
+
+## Application features
+
+- **Terminal-style UI** in Jetpack Compose with a green-on-black theme
+- **Three-step flow** — target → SIM → quantity
+- **Auto-filled target** — the sender's own number on another active SIM is suggested automatically
+- **Foreground service** with notification-based progress and an in-app log stream
+- **Local history** stored as JSON in `SharedPreferences` via Gson; entries can be inspected, copied, or cleared
+- **Panic wipe** — clears `SharedPreferences`, deletes the cache directory, and restarts the app
+- **Bilingual** — full English and Persian strings (`stringsEn` / `stringsFa`)
+- **First-run legal disclaimer** — must be accepted before the app becomes usable
+
+### Operating modes
+
+The app supports two modes, selected at build time via `android/local.properties`:
 
 | Behavior | Offline (default) | Subscription |
 |---|---|---|
-| SUBSCRIPTION_ENABLED | false | true |
+| `SUBSCRIPTION_ENABLED` | `false` | `true` |
 | Backend required | No | Yes |
 | Network requests | None | Cloudflare Worker |
-| Credits / payments / admin | Disabled | Enabled |
+| Credit checks | Skipped | Required before each send |
+| Admin panel | Hidden | Unlocked via 5-tap Device ID |
+| Payments | Disabled | NOWPayments |
 
-In offline mode the subscription code paths are bypassed entirely — only device telephony is used. In subscription mode, the app contacts the Worker before each operation to validate credits and record usage. Both the app flag and the Worker config must match.
+These values are injected into `BuildConfig`:
 
-## Quick start
+```groovy
+buildConfigField "String",  "BACKEND_URL",         "\"${backendUrl}\""
+buildConfigField "boolean", "SUBSCRIPTION_ENABLED", "${subscriptionEnabled}"
+```
 
-Android:
+If `SUBSCRIPTION_ENABLED=true` and `BACKEND_URL` is still the placeholder, the app refuses to start and shows a configuration error screen instead of the main UI.
 
-    cd android
-    cp local.properties.example local.properties   # fill in SDK path & any flags
-    ./gradlew :app:assembleDebug
+### Admin panel (subscription mode only)
 
-Requirements: JDK 17, Android SDK 35, Gradle 9.5, device/emulator API 29+.
+The admin tab is hidden by default. It becomes visible after tapping the Device ID in Settings five times and authenticating with a password that is sent to the Worker as `Authorization: Bearer <password>`. Sections:
 
-Backend (only for subscription mode):
+- **Dashboard** — total users, total revenue, total SMS sent
+- **Users** — search by Device ID, set credits, ban / unban, delete
+- **Transactions** — payment records with status
+- **Plans** — edit name, price (USD), credit amount, and active state
 
-    cd backend
-    npm ci
-    cp wrangler.local.jsonc.example wrangler.local.jsonc   # set D1 ID, URL
-    cp .dev.vars.example .dev.vars                          # set secrets
-    npm test
-    npx wrangler deploy
+## Backend (optional)
 
-Never commit local.properties, .dev.vars, wrangler.local.jsonc, signing keys, or payment credentials.
+A TypeScript Cloudflare Worker backed by a D1 (SQLite) database. It provides:
+
+- Device registration and credit lookup
+- Credit consumption on each send
+- Payment invoices via NOWPayments
+- Plan listing for the client
+- Admin routes for users, transactions, plans, and stats
+
+The Worker only runs when `SUBSCRIPTION_ENABLED=true` is set consistently in both the Android build and the Worker configuration.
 
 ## Tech stack
 
-- App: Kotlin, Jetpack Compose, AGP 9.3.3, Gradle 9.5, Java 17, compileSdk/targetSdk 35, min API 29.
-- Backend: TypeScript on Cloudflare Workers, D1 (SQLite), NOWPayments, Vitest.
+**Android**
 
-## Repository layout
+- Kotlin `2.2.10`, Jetpack Compose (BOM `2024.06.00`), Material 3
+- Android Gradle Plugin `9.3.3`, Gradle `9.5`, Java `17`
+- `compileSdk` / `targetSdk` `35`, `minSdk` `29` (Android 10)
+- Application ID `com.arashxzo.blackout`
+- Release build: `minifyEnabled true` + `shrinkResources true` (R8)
+- OkHttp `4.12.0` for subscription-mode networking
+- Gson `2.10.1` for local history serialization
 
-    .
-    ├── android/          # Kotlin app
-    ├── backend/          # Cloudflare Worker + D1 schema
-    ├── screenshots/
-    ├── LICENSE
-    └── README.md
+**Backend**
+
+- TypeScript on Cloudflare Workers
+- Cloudflare D1 for storage
+- NOWPayments for payment processing
+- Vitest with the Cloudflare Workers test environment
 
 ## Permissions
 
-- SEND_SMS – to transmit the payload.
-- READ_PHONE_STATE / SIM info – to select the correct subscription.
-- INTERNET – only used in subscription mode.
+Declared in `AndroidManifest.xml`:
 
-Grant these only on a test device you control. "Clear data" in Settings permanently erases local history.
+| Permission | Purpose |
+|---|---|
+| `SEND_SMS` | Transmit the PDU |
+| `READ_PHONE_STATE` | List active SIM subscriptions |
+| `READ_PHONE_NUMBERS` | Auto-fill the sender's own number |
+| `INTERNET` / `ACCESS_NETWORK_STATE` | Subscription mode only |
+| `FOREGROUND_SERVICE` / `FOREGROUND_SERVICE_DATA_SYNC` | Foreground sending service |
+| `POST_NOTIFICATIONS` | Progress notification (Android 13+) |
 
-## Contributing
+In offline mode, the two network permissions are declared but never used — no call is made to `BACKEND_URL`.
 
-1. Keep PRs scoped to one issue.
-2. Run npm test (backend) and build the app before submitting.
-3. Never include credentials, .dev.vars, or real user data.
-4. Preserve the safety notices above.
+## Repository layout
+
+```text
+.
+├── android/
+│   ├── app/
+│   │   ├── src/main/
+│   │   │   ├── AndroidManifest.xml
+│   │   │   └── java/com/arashxzo/blackout/
+│   │   │       ├── MainActivity.kt
+│   │   │       └── SmsService.kt
+│   │   ├── build.gradle
+│   │   └── proguard-rules.pro
+│   ├── build.gradle
+│   ├── settings.gradle
+│   ├── gradle.properties
+│   ├── gradlew / gradlew.bat
+│   ├── gradle/wrapper/
+│   └── local.properties.example
+├── backend/
+│   ├── src/                 # Cloudflare Worker
+│   ├── test/                # Backend tests
+│   ├── schema.sql           # D1 schema
+│   ├── .dev.vars.example
+│   └── wrangler.local.jsonc.example
+├── screenshots/
+├── LICENSE
+└── README.md
+```
+
+## Disclaimer
+
+For authorized security research and testing on devices and SIM cards you own or have explicit permission to test. Do not use against systems or people without consent. Sending unsolicited or bulk messages can cause disruption, incur costs, and violate laws.
 
 ## License
 
-Apache License 2.0 — see LICENSE.
+Licensed under the **Apache License 2.0** — see [LICENSE](LICENSE).
