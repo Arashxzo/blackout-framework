@@ -1,140 +1,103 @@
 # BLACKOUT
 
-**An Android framework for controlled research and testing of SMS capabilities**
+**An Android framework for controlled research on SMS payload transmission**
 
-BLACKOUT is a native Android application built with Kotlin and Jetpack Compose. The project includes an Android app and an optional Cloudflare Workers backend. The backend supports subscription and credit management; the app runs without a backend by default.
+BLACKOUT is a native Android app (Kotlin + Jetpack Compose) that sends a binary SMS payload to a target number using a foreground service. It includes an optional Cloudflare Workers backend for subscription and credit management. By default, the app runs fully offline and makes no network requests.
 
-> **Use responsibly:** SMS capabilities in this project must only be tested on devices and SIM cards that you own or for which you have explicit, documented authorization. Sending unsolicited or bulk messages to other people, phone numbers, or services may cause disruption, incur costs, and result in legal consequences. Users are responsible for complying with applicable laws and obtaining any required consent.
+> **Use responsibly.** Test only on devices and SIM cards you own or have explicit written authorization for. Sending unsolicited or bulk messages can cause disruption, incur costs, and violate laws.
 
 ## Screenshots
 
-| Home | History |
+| Home | History | Settings | Admin |
+|---|---|---|---|
+| ![Home](screenshots/home.jpg) | ![History](screenshots/history.jpg) | ![Settings](screenshots/settings.jpg) | ![Admin](screenshots/admin-panel.jpg) |
+
+## What the app does
+
+1. The user picks a target phone number, a quantity, a SIM slot, and a payload (destination port + data) from the UI in MainActivity.
+2. The app checks runtime permissions (SEND_SMS, phone state) and starts a foreground service (SmsService) with the user's parameters.
+3. SmsService acquires the correct SmsManager for the chosen SIM slot and calls sendDataMessage(target, port, pdu, …) in a loop for the requested quantity.
+4. A persistent notification shows progress; results are written to local history.
+5. All operations happen locally in offline mode — no backend is contacted.
+
+## How the SMS payload works
+
+BLACKOUT does not use sendTextMessage(). Instead it uses SmsManager.sendDataMessage() to transmit a raw binary PDU (Protocol Data Unit) — the low-level on-air format of an SMS.
+
+- PDU – a ByteArray built in SmsService (e.g. byteArrayOf(0x01, 0x06, …)) that represents the binary body of the message.
+- Destination port – the data-message port (e.g. 2948), which tells the receiving handset/OEM how to route the binary payload.
+- Because this is a data SMS (not text), it is typically used for machine-to-machine signaling and is the core of the project's research scope.
+
+## Key source files
+
+| File | Role |
 |---|---|
-| ![Home screen](screenshots/home.jpg) | ![History screen](screenshots/history.jpg) |
-
-| Settings | Admin panel |
-|---|---|
-| ![Settings screen](screenshots/settings.jpg) | ![Admin panel](screenshots/admin-panel.jpg) |
-
-## Features
-
-- Native Android interface built with Jetpack Compose
-- English and Persian user interfaces
-- SIM information and device-related settings
-- Local app history and history browsing
-- Data-clearing option in Settings
-- Runs independently of the backend by default
-- Optional backend for credit, plan, payment, and administration features
+| MainActivity.kt | Jetpack Compose UI, input validation, permission requests, starts the service |
+| SmsService.kt | Foreground service; builds the PDU and calls sendDataMessage() for each SIM and quantity |
+| HistoryStore / settings | Persists operations, clears data on demand |
+| backend/src/ | Optional Cloudflare Worker for subscription / credit / admin |
 
 ## Operating modes
 
-| Feature | Offline (default) | Subscription |
+| Behavior | Offline (default) | Subscription |
 |---|---|---|
-| `SUBSCRIPTION_ENABLED` | `false` | `true` |
+| SUBSCRIPTION_ENABLED | false | true |
 | Backend required | No | Yes |
-| Network requests for subscription features | None | Cloudflare Worker |
-| Credit and payment management | Disabled | Enabled |
-| Admin panel | Disabled | Enabled |
+| Network requests | None | Cloudflare Worker |
+| Credits / payments / admin | Disabled | Enabled |
 
-Subscription mode must be configured consistently in the Android app and the backend. If you do not need the backend, keep the default offline mode. In this mode, the app makes no network requests for subscription, payment, or credit-management services.
+In offline mode the subscription code paths are bypassed entirely — only device telephony is used. In subscription mode, the app contacts the Worker before each operation to validate credits and record usage. Both the app flag and the Worker config must match.
 
-## Technology
+## Quick start
 
-### Android app
+Android:
 
-- Kotlin and Jetpack Compose
-- Android Gradle Plugin `9.3.3`
-- Gradle Wrapper `9.5.0`
-- Java 17
-- `compileSdk` and `targetSdk`: 35
-- Minimum Android version: API 29 (Android 10)
+    cd android
+    cp local.properties.example local.properties   # fill in SDK path & any flags
+    ./gradlew :app:assembleDebug
 
-### Optional backend
+Requirements: JDK 17, Android SDK 35, Gradle 9.5, device/emulator API 29+.
 
-- TypeScript on Cloudflare Workers
-- Cloudflare D1 for storage
-- NOWPayments for subscription-mode payment flows
-- Vitest and the Cloudflare Workers test environment
+Backend (only for subscription mode):
 
-## Repository structure
+    cd backend
+    npm ci
+    cp wrangler.local.jsonc.example wrangler.local.jsonc   # set D1 ID, URL
+    cp .dev.vars.example .dev.vars                          # set secrets
+    npm test
+    npx wrangler deploy
 
-```text
-.
-├── android/
-│   ├── app/                 # Android application
-│   ├── gradle/              # Gradle Wrapper
-│   └── local.properties.example
-├── backend/
-│   ├── src/                 # Cloudflare Worker
-│   ├── test/                # Backend tests
-│   ├── schema.sql           # D1 database schema
-│   ├── .dev.vars.example
-│   └── wrangler.local.jsonc.example
-├── screenshots/
-├── LICENSE
-└── README.md
-```
+Never commit local.properties, .dev.vars, wrangler.local.jsonc, signing keys, or payment credentials.
 
-## Development requirements
+## Tech stack
 
-**Android**
+- App: Kotlin, Jetpack Compose, AGP 9.3.3, Gradle 9.5, Java 17, compileSdk/targetSdk 35, min API 29.
+- Backend: TypeScript on Cloudflare Workers, D1 (SQLite), NOWPayments, Vitest.
 
-- Android Studio compatible with Gradle 9.5
-- JDK 17 or newer
-- Android SDK Platform 35
-- A test device or emulator running API 29 or newer
+## Repository layout
 
-**Backend** (only if developing subscription mode)
+    .
+    ├── android/          # Kotlin app
+    ├── backend/          # Cloudflare Worker + D1 schema
+    ├── screenshots/
+    ├── LICENSE
+    └── README.md
 
-- Node.js 20 or newer and npm
-- A Cloudflare account with Workers and D1 access
-- NOWPayments credentials for the intended test or production environment
+## Permissions
 
-## Configuration
+- SEND_SMS – to transmit the payload.
+- READ_PHONE_STATE / SIM info – to select the correct subscription.
+- INTERNET – only used in subscription mode.
 
-The `*.example` files are templates. Before development, copy the appropriate template for each component to its local configuration file, and enter values only in the local copy:
-
-- Android: `android/local.properties.example`
-- Worker settings and D1 database ID: `backend/wrangler.local.jsonc.example`
-- Backend secrets: `backend/.dev.vars.example`
-
-For subscription mode, `SUBSCRIPTION_ENABLED` must be configured consistently in the Android and Worker settings, and the backend URL in the Android configuration must point to the intended Worker. In the default offline mode, the app does not require a backend.
-
-**Never commit secrets.** Local files such as `local.properties`, `.dev.vars`, and `wrangler.local.jsonc`, as well as signing keys and payment-service credentials, must not be committed or published. Do not use sample values as real credentials.
-
-## Backend tests
-
-Tests use the configured Vitest runner and Cloudflare test environment. In PowerShell:
-
-```powershell
-cd backend
-npm ci
-npm test
-```
-
-To keep the test runner active while developing:
-
-```powershell
-npm run test:watch
-```
-
-The existing tests cover API routes, subscription settings, and storage behavior. See `backend/test/` and `backend/src/` for implementation details.
-
-## Permissions and privacy
-
-Depending on the features you use, the app requests permissions including SMS sending, phone/SIM information, and internet access (for subscription mode). Review the purpose of each permission before granting it, and only proceed on a test device under your control.
-
-In the default offline mode, subscription and backend features are disabled. Subscription mode communicates with external services; review your configuration and the applicable privacy policies and terms before using it. Clearing data in the app cannot be undone; confirm the action only when you intend to delete local history and data.
+Grant these only on a test device you control. "Clear data" in Settings permanently erases local history.
 
 ## Contributing
 
-When contributing:
-
-1. Keep changes focused on a specific issue.
-2. Run relevant tests and include the results in your change description.
-3. Do not submit local configuration files, keys, passwords, or real user data.
-4. Preserve safeguards for authorized and controlled use.
+1. Keep PRs scoped to one issue.
+2. Run npm test (backend) and build the app before submitting.
+3. Never include credentials, .dev.vars, or real user data.
+4. Preserve the safety notices above.
 
 ## License
 
-This project is licensed under the **Apache License 2.0**. See [LICENSE](LICENSE) for the full text.
+Apache License 2.0 — see LICENSE.
